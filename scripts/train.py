@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Train an FP32 nanoGPT (Shakespeare-char) on CPU.
+"""Train an FP32 nanoGPT (Shakespeare-char) on CPU or a CUDA GPU (--device cuda).
 
 Default nanoGPT schedule (linear warmup + cosine decay to min_lr), AdamW(0.9, 0.99),
 wd 0.1 on 2-D params only, grad clip 1.0. Time-boxable with --max-minutes: the cosine
@@ -9,6 +9,9 @@ schedule is defined over --iters, and training stops early if the wall-clock box
   python3 scripts/train.py --model tiny --out artifacts/models/tiny/ckpt.pt
   python3 scripts/train.py --model shakespeare --iters 2500 --batch 16 --max-minutes 75 \
       --out artifacts/ckpt/shakespeare/ckpt.pt
+  # nanoGPT's reference schedule (5,000 iters x 64 x 256 tokens) on a GPU, FP32 maths (TF32 off):
+  python3 scripts/train.py --model shakespeare --device cuda --iters 5000 --batch 64 --save-every 250 \
+      --out runs/shakespeare_gpu/ckpt.pt
 """
 from __future__ import annotations
 
@@ -41,10 +44,15 @@ def main():
     ap.add_argument("--threads", type=int, default=4)
     ap.add_argument("--seed", type=int, default=1337)
     ap.add_argument("--save-every", type=int, default=0, help="also write <out>_last.pt every N iters")
+    ap.add_argument("--device", default="cpu", help="cpu or cuda")
     ap.add_argument("--resume", default=None, help="checkpoint to resume weights (+ optimizer if saved) from")
     args = ap.parse_args()
 
     torch.set_num_threads(args.threads)
+    dev = torch.device(args.device)
+    if dev.type == "cuda":   # keep FP32 maths comparable with the CPU runs (no TF32 matmuls)
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
     torch.manual_seed(args.seed)
     rng = np.random.default_rng(args.seed)
     train, val, chars = load_shakespeare()
@@ -61,6 +69,7 @@ def main():
         rng = np.random.default_rng(args.seed + start)   # fresh batch stream after resume
         print(f"resumed from {args.resume} at iter {start}", flush=True)
 
+    model.to(dev)
     decay = [p for n, p in model.named_parameters() if p.dim() >= 2]
     nodecay = [p for n, p in model.named_parameters() if p.dim() < 2]
     opt = torch.optim.AdamW([{"params": decay, "weight_decay": 0.1},
@@ -68,7 +77,8 @@ def main():
                             lr=args.lr, betas=(0.9, 0.99))
     opt_path = Path(args.out).with_suffix(".opt.pt")
     if ck is not None and Path(args.resume).with_suffix(".opt.pt").exists():
-        opt.load_state_dict(torch.load(Path(args.resume).with_suffix(".opt.pt"), weights_only=False))
+        opt.load_state_dict(torch.load(Path(args.resume).with_suffix(".opt.pt"), map_location=dev,
+                                       weights_only=False))
         print("optimizer state restored", flush=True)
 
     def lr_at(it):
@@ -81,7 +91,7 @@ def main():
         ix = rng.integers(0, len(data) - T - 1, bs)
         x = torch.from_numpy(np.stack([data[i:i + T] for i in ix]).astype(np.int64))
         y = torch.from_numpy(np.stack([data[i + 1:i + 1 + T] for i in ix]).astype(np.int64))
-        return x, y
+        return x.to(dev), y.to(dev)
 
     eval_rng_state = np.random.default_rng(12345)
     vi = eval_rng_state.integers(0, len(val) - T - 1, args.eval_batches * args.batch)
@@ -94,7 +104,7 @@ def main():
             ix = vi[j * args.batch:(j + 1) * args.batch]
             x = torch.from_numpy(np.stack([val[i:i + T] for i in ix]).astype(np.int64))
             y = torch.from_numpy(np.stack([val[i + 1:i + 1 + T] for i in ix]).astype(np.int64))
-            losses.append(model(x, y)[1].item())
+            losses.append(model(x.to(dev), y.to(dev))[1].item())
         model.train()
         return float(np.mean(losses))
 
@@ -134,7 +144,8 @@ def main():
         if it % 50 == 0:
             print(f"  it {it} loss {loss.item():.4f} lr {lr_at(it):.2e}", flush=True)
     summary = {"model": args.model, "best_val_est": best[0], "best_iter": best[1],
-               "last_iter": it, "minutes": (time.time() - t0) / 60, "args": vars(args)}
+               "last_iter": it, "minutes": (time.time() - t0) / 60, "args": vars(args),
+               "device": torch.cuda.get_device_name(0) if dev.type == "cuda" else "cpu"}
     Path(args.out).with_suffix(".json").write_text(json.dumps({**summary, "log": log}, indent=1))
     print(json.dumps(summary))
 
